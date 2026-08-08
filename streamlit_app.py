@@ -654,9 +654,12 @@ if query:
     )
 
 
-    if res.status_code != 200:
 
-        st.error("Backend error")
+    if res.status_code != 200:
+        st.error(f"Backend error: HTTP {res.status_code}")
+        st.write("URL called:")
+        st.code(f"{API_URL}/query")
+        st.write("Backend response:")
         st.code(res.text)
         st.stop()
 
