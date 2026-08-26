@@ -331,17 +331,7 @@ def query(req: QueryRequest):
         answer_parts = []
 
         for chunk in stream_answer(prompt):
-
-            if isinstance(chunk, dict):
-
-                answer_parts.append(
-                    chunk.get("response")
-                    or chunk.get("text")
-                    or ""
-                )
-
-            else:
-                answer_parts.append(str(chunk))
+            answer_parts.append(chunk)
 
         answer = "".join(answer_parts).strip()
 
