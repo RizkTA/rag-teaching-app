@@ -31,7 +31,26 @@ except Exception as e:
 # =====================================
 # FASTAPI
 # =====================================
+from groq import Groq
 app = FastAPI()
+@app.get("/groq-models")
+def groq_models():
+    try:
+        client = Groq(
+            api_key=os.getenv("GROQ_API_KEY")
+        )
+
+        models = client.models.list()
+
+        return {
+            "api_key_exists": bool(os.getenv("GROQ_API_KEY")),
+            "models": [model.id for model in models.data]
+        }
+
+    except Exception as e:
+        return {
+            "error": str(e)
+        }
 from qdrant_client import QdrantClient
 from qdrant_client.http.models import PayloadSchemaType
 from app.history import delete_uploaded_file
