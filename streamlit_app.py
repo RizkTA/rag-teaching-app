@@ -1044,16 +1044,20 @@ if st.session_state.get("authenticated", False):
                 job = response.json()
 
                 st.session_state.upload_job_id = job["job_id"]
-
                 st.session_state.upload_filename = uploaded_file.name
-
                 st.session_state.upload_running = True
 
                 st.rerun()
 
             else:
 
-                st.error("Upload failed.")
+                st.error(f"Upload failed: HTTP {response.status_code}")
+
+                st.write("Backend response:")
+                st.code(response.text)
+
+                st.write("URL:")
+                st.code(f"{API_URL}/upload_file")
 
 ########################################################################
 # PROGRESS MONITOR
