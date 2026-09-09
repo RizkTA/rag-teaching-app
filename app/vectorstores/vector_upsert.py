@@ -1,5 +1,5 @@
 from app.embeddings.embedder import embed_texts
-from app.jobs import get_job, list_jobs, update_job, create_job, finish_job,delete_job
+from app.jobs import update_job
 
 import gc
 import psutil
@@ -9,7 +9,78 @@ import ctypes
 class VectorUpsert:
 
     def __init__(self, store):
+
         self.store = store
+
+        print(
+            "🔥 VectorUpsert initialized",
+            flush=True
+        )
+
+
+    # ============================================================
+    # MEMORY
+    # ============================================================
+
+    @staticmethod
+    def memory(label):
+
+        try:
+
+            rss_mb = (
+                psutil.Process()
+                .memory_info()
+                .rss
+                / 1024
+                / 1024
+            )
+
+            print(
+                f"🧠 {label}: {rss_mb:.1f} MB",
+                flush=True
+            )
+
+            return rss_mb
+
+        except Exception as e:
+
+            print(
+                f"⚠️ Memory check failed: {e}",
+                flush=True
+            )
+
+            return None
+
+
+    # ============================================================
+    # CLEAN MEMORY
+    # ============================================================
+
+    @staticmethod
+    def cleanup_memory():
+
+        try:
+
+            gc.collect()
+
+        except Exception:
+
+            pass
+
+        try:
+
+            ctypes.CDLL(
+                "libc.so.6"
+            ).malloc_trim(0)
+
+        except Exception:
+
+            pass
+
+
+    # ============================================================
+    # UPSERT CHUNKS
+    # ============================================================
 
     def upsert_chunks(
         self,
@@ -17,127 +88,292 @@ class VectorUpsert:
         job_id=None
     ):
 
-        print("=" * 80)
-        print("🔥 UPSERT START")
-        print("=" * 80)
+        print("=" * 80, flush=True)
+
+        print(
+            "🔥 UPSERT START",
+            flush=True
+        )
+
+        print("=" * 80, flush=True)
+
+
+        # ========================================================
+        # EMPTY INPUT
+        # ========================================================
 
         if not chunks:
+
+            print(
+                "⚠️ No chunks supplied",
+                flush=True
+            )
+
             return {
+
                 "status": "empty",
+
                 "inserted": 0
+
             }
 
-        # --------------------------------------------------
-        # Validate chunks
-        # --------------------------------------------------
 
-        valid_chunks = []
+        self.memory(
+            "MEMORY UPSERT START"
+        )
 
-        for chunk in chunks:
 
-            text = chunk.get("text")
-
-            if text is None:
-                continue
-
-            text = str(text).strip()
-
-            if not text:
-                continue
-
-            chunk["text"] = text
-
-            valid_chunks.append(chunk)
-
-        if not valid_chunks:
-
-            return {
-                "status": "empty_text",
-                "inserted": 0
-            }
-
-        print("Valid chunks:", len(valid_chunks))
+        # ========================================================
+        # EMBEDDING BATCH SIZE
+        # ========================================================
+        #
+        # Keep this small for Render.
+        #
+        # 8 is a conservative value for bge-small.
+        #
+        # If memory is still high, reduce to 4.
+        #
+        # Do NOT increase this yet.
+        # ========================================================
 
         EMBED_BATCH = 8
 
+
         inserted = 0
 
+
+        # ========================================================
+        # PROCESS CHUNKS DIRECTLY
+        # ========================================================
+        #
+        # We don't need to make a second large copy of the
+        # entire chunks list.
+        # ========================================================
+
+        total_chunks = len(chunks)
+
         total_batches = (
-            len(valid_chunks)
+            total_chunks
             + EMBED_BATCH
             - 1
         ) // EMBED_BATCH
 
-        # --------------------------------------------------
-        # Process batches
-        # --------------------------------------------------
+
+        print(
+            f"📦 Total chunks: {total_chunks}",
+            flush=True
+        )
+
+        print(
+            f"📦 Embedding batch size: {EMBED_BATCH}",
+            flush=True
+        )
+
+        print(
+            f"📦 Total batches: {total_batches}",
+            flush=True
+        )
+
+
+        # ========================================================
+        # BATCH LOOP
+        # ========================================================
 
         for batch_index in range(
             0,
-            len(valid_chunks),
+            total_chunks,
             EMBED_BATCH
         ):
 
             batch_number = (
-                batch_index // EMBED_BATCH
+                batch_index
+                // EMBED_BATCH
             ) + 1
 
-            batch = valid_chunks[
+
+            # ----------------------------------------------------
+            # Get current batch
+            # ----------------------------------------------------
+
+            batch = chunks[
                 batch_index:
                 batch_index + EMBED_BATCH
             ]
 
+
+            print(
+                "",
+                flush=True
+            )
+
+            print(
+                "=" * 60,
+                flush=True
+            )
+
+            print(
+                f"🔥 BATCH {batch_number}/{total_batches}",
+                flush=True
+            )
+
+            print(
+                f"📦 Chunks in batch: {len(batch)}",
+                flush=True
+            )
+
+            print(
+                "=" * 60,
+                flush=True
+            )
+
+
+            self.memory(
+                f"MEMORY BEFORE BATCH {batch_number}"
+            )
+
+
+            # ----------------------------------------------------
+            # Job progress
+            # ----------------------------------------------------
+
             if job_id:
 
                 progress = min(
+
                     95,
-                    55 + int(
-                        batch_number * 40 / total_batches
+
+                    55
+                    + int(
+                        batch_number
+                        * 40
+                        / total_batches
                     )
+
                 )
 
                 update_job(
+
                     job_id,
+
                     progress=progress,
-                    stage=f"🧠 Embedding batch {batch_number}/{total_batches}"
+
+                    stage=(
+                        f"🧠 Embedding batch "
+                        f"{batch_number}/"
+                        f"{total_batches}"
+                    )
                 )
 
-            print(
-                f"\n🔥 Batch {batch_number}/{total_batches}"
-            )
+
+            # ----------------------------------------------------
+            # Temporary objects
+            # ----------------------------------------------------
 
             texts = None
+
             vectors = None
+
             ids = None
+
             payloads = None
+
 
             try:
 
+                # =================================================
+                # EXTRACT TEXT
+                # =================================================
+
                 texts = [
-                    c["text"]
-                    for c in batch
+
+                    str(
+                        chunk["text"]
+                    ).strip()
+
+                    for chunk in batch
+
+                    if chunk.get("text")
                 ]
 
-                vectors = embed_texts(texts)
+
+                if not texts:
+
+                    print(
+                        "⚠️ Batch contains no valid text",
+                        flush=True
+                    )
+
+                    continue
+
+
+                print(
+                    f"📝 Texts prepared: {len(texts)}",
+                    flush=True
+                )
+
+
+                # =================================================
+                # EMBEDDING
+                # =================================================
+
+                print(
+                    "🔥 Calling embed_texts()...",
+                    flush=True
+                )
+
+                self.memory(
+                    f"MEMORY BEFORE EMBEDDING BATCH {batch_number}"
+                )
+
+
+                vectors = embed_texts(
+                    texts
+                )
+
+
+                print(
+                    f"🔥 Embeddings returned: "
+                    f"{len(vectors)}",
+                    flush=True
+                )
+
+
+                self.memory(
+                    f"MEMORY AFTER EMBEDDING BATCH {batch_number}"
+                )
+
+
+                # =================================================
+                # VALIDATE EMBEDDINGS
+                # =================================================
 
                 if not vectors:
+
                     raise RuntimeError(
-                        "Embedding failed."
+                        "Embedding returned no vectors."
                     )
+
 
                 if len(vectors) != len(texts):
 
                     raise RuntimeError(
 
-                        f"Embedding count mismatch "
+                        "Embedding count mismatch: "
 
-                        f"{len(vectors)} != {len(texts)}"
+                        f"{len(vectors)} != "
+                        f"{len(texts)}"
 
                     )
+
+
+                # =================================================
+                # BUILD IDS AND PAYLOADS
+                # =================================================
 
                 ids = []
 
                 payloads = []
+
 
                 for vector, chunk in zip(
                     vectors,
@@ -149,9 +385,11 @@ class VectorUpsert:
                         {}
                     )
 
+
                     ids.append(
                         chunk["id"]
                     )
+
 
                     payloads.append({
 
@@ -209,11 +447,22 @@ class VectorUpsert:
 
                     })
 
+
+                # =================================================
+                # UPLOAD TO QDRANT
+                # =================================================
+
                 print(
-                    "Uploading",
-                    len(ids),
-                    "vectors"
+                    f"💾 Uploading {len(ids)} vectors "
+                    f"to Qdrant...",
+                    flush=True
                 )
+
+
+                self.memory(
+                    f"MEMORY BEFORE QDRANT BATCH {batch_number}"
+                )
+
 
                 self.store.upsert(
 
@@ -225,94 +474,124 @@ class VectorUpsert:
 
                 )
 
+
                 inserted += len(ids)
 
+
                 print(
-
-                    "Memory:",
-
-                    round(
-
-                        psutil.Process()
-
-                        .memory_info()
-
-                        .rss
-
-                        / 1024 / 1024,
-
-                        1
-
-                    ),
-
-                    "MB"
-
+                    f"✅ QDRANT UPLOAD COMPLETE "
+                    f"BATCH {batch_number}/{total_batches}",
+                    flush=True
                 )
+
+
+                print(
+                    f"✅ Total inserted so far: "
+                    f"{inserted}",
+                    flush=True
+                )
+
+
+                self.memory(
+                    f"MEMORY AFTER QDRANT BATCH {batch_number}"
+                )
+
+
+            except Exception as e:
+
+                print("=" * 60, flush=True)
+
+                print(
+                    f"❌ BATCH {batch_number} FAILED",
+                    flush=True
+                )
+
+                print(
+                    "ERROR:",
+                    str(e),
+                    flush=True
+                )
+
+                print("=" * 60, flush=True)
+
+
+                raise
+
 
             finally:
 
-                try:
-                    del metadata
-                except:
-                    pass
+                # =================================================
+                # FREE TEMPORARY OBJECTS
+                # =================================================
 
                 try:
+
                     del texts
-                except:
-                    pass
-
-                try:
-                    del vectors
-                except:
-                    pass
-
-                try:
-                    del ids
-                except:
-                    pass
-
-                try:
-                    del payloads
-                except:
-                    pass
-
-                try:
-                    del batch
-                except:
-                    pass
-
-                gc.collect()
-
-                try:
-
-                    ctypes.CDLL(
-                        "libc.so.6"
-                    ).malloc_trim(0)
 
                 except Exception:
 
                     pass
 
-        # --------------------------------------------------
-        # Final cleanup
-        # --------------------------------------------------
 
-        try:
-            del valid_chunks
-        except:
-            pass
+                try:
 
-        gc.collect()
+                    del vectors
 
-        try:
+                except Exception:
 
-            ctypes.CDLL(
-                "libc.so.6"
-            ).malloc_trim(0)
+                    pass
 
-        except Exception:
 
-            pass
+                try:
+
+                    del ids
+
+                except Exception:
+
+                    pass
+
+
+                try:
+
+                    del payloads
+
+                except Exception:
+
+                    pass
+
+
+                try:
+
+                    del batch
+
+                except Exception:
+
+                    pass
+
+
+                self.cleanup_memory()
+
+
+                self.memory(
+                    f"MEMORY AFTER CLEANUP BATCH {batch_number}"
+                )
+
+
+        # ========================================================
+        # FINAL CLEANUP
+        # ========================================================
+
+        self.cleanup_memory()
+
+
+        self.memory(
+            "FINAL MEMORY AFTER UPSERT"
+        )
+
+
+        # ========================================================
+        # JOB UPDATE
+        # ========================================================
 
         if job_id:
 
@@ -326,9 +605,25 @@ class VectorUpsert:
 
             )
 
-        print("=" * 80)
-        print("✅ UPSERT COMPLETE")
-        print("=" * 80)
+
+        # ========================================================
+        # COMPLETE
+        # ========================================================
+
+        print("=" * 80, flush=True)
+
+        print(
+            "✅ UPSERT COMPLETE",
+            flush=True
+        )
+
+        print(
+            f"✅ TOTAL INSERTED: {inserted}",
+            flush=True
+        )
+
+        print("=" * 80, flush=True)
+
 
         return {
 

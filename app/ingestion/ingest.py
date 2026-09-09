@@ -1,12 +1,25 @@
 import os
 import uuid
 import hashlib
+import gc
+import traceback
+import ctypes
+import time
+
+print("🔥 INGEST.PY IMPORT START", flush=True)
+
+
+# ============================================================
+# IMPORTS
+# ============================================================
+
 from app.ingestion.chunker import (
     chunk_text,
     stream_chunks
 )
+
 from .pdf_stream import stream_pdf_pages
-print("🔥 INGEST.PY IMPORT START")
+
 from pypdf import PdfReader
 
 from qdrant_client.models import (
@@ -20,32 +33,124 @@ from app.config import (
     QDRANT_COLLECTION,
     EMBED_DIM
 )
+
 from app.jobs import update_job
+
 from app.vectorstores.qdrant_store import QdrantStore
 from app.vectorstores.vector_upsert import VectorUpsert
+
 import psutil
 
+import fitz
+import pytesseract
+
+from PIL import Image
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+print(
+    f"CONFIG QDRANT_URL = {QDRANT_URL}",
+    flush=True
+)
+
+print(
+    f"CONFIG COLLECTION = {QDRANT_COLLECTION}",
+    flush=True
+)
+
+print(
+    f"CONFIG EMBED_DIM = {EMBED_DIM}",
+    flush=True
+)
+
+
+# ============================================================
+# MEMORY DIAGNOSTICS
+# ============================================================
+
 def mem(label):
-    print(
-        label,
-        psutil.Process().memory_info().rss / 1024 / 1024,
-        "MB"
-    )
-# ==========================================
+
+    try:
+
+        process = psutil.Process()
+
+        rss_mb = (
+            process.memory_info().rss
+            / 1024
+            / 1024
+        )
+
+        print(
+            f"🧠 {label}: {rss_mb:.1f} MB",
+            flush=True
+        )
+
+        return rss_mb
+
+    except Exception as e:
+
+        print(
+            f"⚠️ Memory check failed: {e}",
+            flush=True
+        )
+
+        return None
+
+
+# ============================================================
+# MEMORY CLEANUP
+# ============================================================
+
+def cleanup_memory():
+
+    try:
+        gc.collect()
+    except Exception:
+        pass
+
+    # Linux only
+    try:
+
+        ctypes.CDLL(
+            "libc.so.6"
+        ).malloc_trim(0)
+
+    except Exception:
+        pass
+
+
+# ============================================================
 # SINGLETONS
-# ==========================================
+# ============================================================
+
 _store = None
 _upserter = None
 
-def get_store():
 
-    print("STORE STEP 1")
+# ============================================================
+# QDRANT STORE
+# ============================================================
+
+def get_store():
 
     global _store
 
+    print(
+        "STORE STEP 1",
+        flush=True
+    )
+
     if _store is None:
 
-        print("STORE STEP 2")
+        print(
+            "STORE STEP 2 - Creating QdrantStore",
+            flush=True
+        )
+
+        mem("BEFORE QDRANT STORE")
 
         _store = QdrantStore(
             QDRANT_URL,
@@ -53,44 +158,91 @@ def get_store():
             EMBED_DIM
         )
 
-        print("STORE STEP 3")
+        mem("AFTER QDRANT STORE")
+
+        print(
+            "STORE STEP 3 - QdrantStore ready",
+            flush=True
+        )
+
+    else:
+
+        print(
+            "STORE ALREADY INITIALIZED",
+            flush=True
+        )
 
     return _store
 
 
+# ============================================================
+# VECTOR UPSERTER
+# ============================================================
+
 def get_upserter():
+
     global _upserter
 
     if _upserter is None:
+
+        print(
+            "🔥 Creating VectorUpsert",
+            flush=True
+        )
+
         _upserter = VectorUpsert(
             get_store()
+        )
+
+        print(
+            "🔥 VectorUpsert ready",
+            flush=True
+        )
+
+    else:
+
+        print(
+            "UPSERTER ALREADY INITIALIZED",
+            flush=True
         )
 
     return _upserter
 
 
-# ==========================================
-# HASH
-# ==========================================
-import hashlib
+# ============================================================
+# FILE HASH
+# ============================================================
 
 def get_file_hash(path: str) -> str:
+
     sha = hashlib.sha256()
 
     with open(path, "rb") as f:
-        while chunk := f.read(8192):
+
+        while True:
+
+            chunk = f.read(8192)
+
+            if not chunk:
+                break
+
             sha.update(chunk)
 
     return sha.hexdigest()
 
-# ==========================================
+
+# ============================================================
 # CLEAN TEXT
-# ==========================================
+# ============================================================
+
 def clean_text(text):
+
     if text is None:
+
         return ""
 
     if isinstance(text, list):
+
         text = " ".join(
             map(str, text)
         )
@@ -104,35 +256,12 @@ def clean_text(text):
     )
 
 
-# ==========================================
-# PDF
-# ==========================================
-
-import psutil
-
-
-import gc
-
-import pytesseract
-from PIL import Image
-
-import gc
-
-import fitz
-import pytesseract
-
-from PIL import Image
-
-
-
-# ==========================================
-# CHUNKING
-# ==========================================
-
-# ==========================================
+# ============================================================
 # CODE DETECTION
-# ==========================================
+# ============================================================
+
 def is_code_chunk(text: str) -> bool:
+
     indicators = [
 
         "#include",
@@ -155,48 +284,81 @@ def is_code_chunk(text: str) -> bool:
     )
 
 
-# ==========================================
+# ============================================================
 # DUPLICATE CHECK
-# ==========================================
+# ============================================================
+
 def file_exists(store, file_hash):
 
     try:
+
+        print(
+            "🔎 Checking whether file already exists...",
+            flush=True
+        )
 
         records, _ = store.client.scroll(
 
             collection_name=QDRANT_COLLECTION,
 
             scroll_filter=Filter(
+
                 must=[
+
                     FieldCondition(
+
                         key="file_hash",
-                        match=MatchValue(value=file_hash)
+
+                        match=MatchValue(
+                            value=file_hash
+                        )
                     )
                 ]
             ),
 
             limit=5,
+
             with_payload=True
         )
 
-        print("HASH LOOKUP:", file_hash)
-        print("MATCHES FOUND:", len(records))
+        print(
+            "HASH LOOKUP:",
+            file_hash,
+            flush=True
+        )
+
+        print(
+            "MATCHES FOUND:",
+            len(records),
+            flush=True
+        )
 
         for r in records:
-            print("MATCH PAYLOAD:", r.payload)
+
+            print(
+                "MATCH PAYLOAD:",
+                r.payload,
+                flush=True
+            )
 
         return len(records) > 0
 
     except Exception as e:
 
-        print("❌ Duplicate check failed:", e)
+        print(
+            "❌ Duplicate check failed:",
+            str(e),
+            flush=True
+        )
+
+        traceback.print_exc()
 
         return False
-from datetime import time
-# ==========================================
+
+
+# ============================================================
 # MAIN INGEST
-# ==========================================
-from app.jobs import update_job
+# ============================================================
 
 def ingest_file(
     path: str,
@@ -204,104 +366,252 @@ def ingest_file(
     replace_existing=True,
     job_id=None
 ):
-    import time
 
     start = time.time()
 
     total_chunks = 0
     pages_processed = 0
 
+    print("=" * 80, flush=True)
 
-    print("=" * 80)
-    print("🔥 INGEST START:", filename)
-    print("=" * 80)
+    print(
+        f"🔥 INGEST START: {filename}",
+        flush=True
+    )
+
+    print(
+        f"📁 PATH: {path}",
+        flush=True
+    )
+
+    print("=" * 80, flush=True)
+
+    mem("MEMORY AT INGEST START")
+
+    # ========================================================
+    # JOB INITIALIZATION
+    # ========================================================
+
     if job_id:
+
         update_job(
+
             job_id,
+
             progress=1,
+
             stage="Initializing upload..."
         )
+
     try:
+
+        # ====================================================
+        # QDRANT STORE
+        # ====================================================
+
+        print(
+            "🔥 Getting Qdrant store...",
+            flush=True
+        )
 
         store = get_store()
 
+        mem("MEMORY AFTER QDRANT STORE")
+
+        # ====================================================
+        # FILE HASH
+        # ====================================================
+
+        print(
+            "🔥 Calculating file hash...",
+            flush=True
+        )
+
         file_hash = get_file_hash(path)
+
+        if not file_hash:
+
+            raise Exception(
+                "Failed to generate file hash"
+            )
+
+        print(
+            "FILE HASH:",
+            file_hash,
+            flush=True
+        )
+
+        # ====================================================
+        # DUPLICATE CHECK
+        # ====================================================
+
         if job_id:
+
             update_job(
+
                 job_id,
+
                 progress=5,
+
                 stage="Checking for duplicates..."
             )
-        if not file_hash:
-            raise Exception("Failed to generate file hash")
 
-        print("FILE HASH:", file_hash)
+        exists = file_exists(
+            store,
+            file_hash
+        )
 
-        # --------------------------------------------------
-        # Duplicate handling
-        # --------------------------------------------------
+        print(
+            "FILE EXISTS:",
+            exists,
+            flush=True
+        )
 
-        exists = file_exists(store, file_hash)
+        print(
+            "REPLACE EXISTING:",
+            replace_existing,
+            flush=True
+        )
 
-        print("FILE EXISTS:", exists)
-        print("REPLACE EXISTING:", replace_existing)
+        # ====================================================
+        # EXISTING FILE
+        # ====================================================
 
         if exists:
 
             if replace_existing:
+
                 if job_id:
+
                     update_job(
+
                         job_id,
+
                         progress=8,
+
                         stage="Removing previous version..."
                     )
-                print("♻ Removing existing vectors")
 
-                store.delete_by_file_hash(file_hash)
+                print(
+                    "♻ Removing existing vectors",
+                    flush=True
+                )
 
-                import time
+                store.delete_by_file_hash(
+                    file_hash
+                )
+
                 time.sleep(1)
+
+                cleanup_memory()
+
+                mem(
+                    "MEMORY AFTER DELETE"
+                )
 
             else:
 
-                elapsed = round(time.time() - start, 1)
+                elapsed = round(
+                    time.time() - start,
+                    1
+                )
+
+                print(
+                    "⚠️ File already exists - skipping",
+                    flush=True
+                )
 
                 return {
+
                     "status": "ok",
+
                     "filename": filename,
+
                     "file_hash": file_hash,
+
                     "chunks": total_chunks,
+
                     "pages": pages_processed,
+
                     "elapsed": elapsed
                 }
 
-        suffix = os.path.splitext(filename)[1].lower()
+        # ====================================================
+        # FILE TYPE
+        # ====================================================
+
+        suffix = os.path.splitext(
+            filename
+        )[1].lower()
+
+        print(
+            f"📄 FILE TYPE: {suffix}",
+            flush=True
+        )
 
         total_chunks = 0
 
-        # ==================================================
+        # ====================================================
         # PDF
-        # ==================================================
+        # ====================================================
 
         if suffix == ".pdf":
+
             if job_id:
+
                 update_job(
+
                     job_id,
+
                     progress=10,
+
                     stage="Reading PDF..."
                 )
-            print("📄 Streaming PDF")
+
+            print(
+                "📄 Streaming PDF",
+                flush=True
+            )
 
             chunk_id = 0
 
+            # ------------------------------------------------
+            # PAGE STREAM
+            # ------------------------------------------------
+
             for page_num, page_text in enumerate(
-                    stream_pdf_pages(path),
-                    start=1
+
+                stream_pdf_pages(path),
+
+                start=1
+
             ):
+
                 pages_processed = page_num
+
+                print("=" * 60, flush=True)
+
+                print(
+                    f"PAGE {page_num}",
+                    flush=True
+                )
+
+                print("=" * 60, flush=True)
+
+                mem(
+                    f"MEMORY START PAGE {page_num}"
+                )
+
+                # ============================================
+                # JOB PROGRESS
+                # ============================================
+
                 if job_id:
+
                     progress = min(
+
                         10 + page_num * 2,
+
                         40
                     )
 
@@ -312,47 +622,71 @@ def ingest_file(
                         progress=progress,
 
                         stage=f"Processing page {page_num}"
-
                     )
-                print("=" * 60)
-                print(f"PAGE {page_num}")
-                print("=" * 60)
 
-                page_text = clean_text(page_text)
+                # ============================================
+                # CLEAN PAGE
+                # ============================================
+
+                page_text = clean_text(
+                    page_text
+                )
 
                 if not page_text:
-                    print("Empty page")
-                    continue
-                if job_id:
-                    progress = min(
-                        10 + page_num * 2,
-                        40
+
+                    print(
+                        "⚠️ Empty page",
+                        flush=True
                     )
+
+                    cleanup_memory()
+
+                    continue
+
+                print(
+                    f"📄 Page characters: {len(page_text)}",
+                    flush=True
+                )
+
+                # ============================================
+                # CHUNKS
+                # ============================================
+
                 structured = []
+
                 estimated_chunks = 0
 
+                print(
+                    "✂️ Starting chunking...",
+                    flush=True
+                )
+
                 for chunk in stream_chunks(
-                        page_text,
-                        job_id=job_id
+
+                    page_text,
+
+                    job_id=job_id
                 ):
 
                     estimated_chunks += 1
 
-                    if job_id:
-                        update_job(
-                            job_id,
-                            stage=f"Embedding page {page_num}",
-                            chunks=chunk_id,
-                            progress=min(80, 55 + estimated_chunks)
-                        )
+                    if not chunk:
 
+                        continue
+
+                    chunk = str(
+                        chunk
+                    ).strip()
 
                     if not chunk:
+
                         continue
 
                     structured.append({
 
-                        "id": str(uuid.uuid4()),
+                        "id": str(
+                            uuid.uuid4()
+                        ),
 
                         "text": chunk,
 
@@ -366,76 +700,185 @@ def ingest_file(
 
                         "metadata": {
 
-                            "file_hash": file_hash,
+                            "file_hash":
+                                file_hash,
 
-                            "filename": filename,
+                            "filename":
+                                filename,
 
-                            "page": page_num,
+                            "page":
+                                page_num,
 
-                            "is_code": is_code_chunk(chunk)
-
+                            "is_code":
+                                is_code_chunk(
+                                    chunk
+                                )
                         }
-
                     })
 
                     chunk_id += 1
 
+                print(
+                    f"✂️ CHUNKS CREATED: {len(structured)}",
+                    flush=True
+                )
+
+                mem(
+                    f"MEMORY BEFORE UPSERT PAGE {page_num}"
+                )
+
+                # ============================================
+                # UPSERT
+                # ============================================
+
                 if structured:
 
                     print(
-                        f"Uploading {len(structured)} chunks"
+                        f"🔥 Uploading {len(structured)} chunks",
+                        flush=True
                     )
 
+                    if job_id:
+
+                        update_job(
+
+                            job_id,
+
+                            stage=(
+                                f"Embedding page "
+                                f"{page_num}"
+                            ),
+
+                            chunks=chunk_id,
+
+                            progress=min(
+                                80,
+                                55 + estimated_chunks
+                            )
+                        )
+
+                    # ----------------------------------------
+                    # THIS IS WHERE FASTEMBED WILL LAZY-LOAD
+                    # ----------------------------------------
+
+                    print(
+                        "🔥 Calling VectorUpsert...",
+                        flush=True
+                    )
 
                     get_upserter().upsert_chunks(
 
                         structured,
 
                         job_id=job_id
-
                     )
 
+                    print(
+                        f"✅ PAGE {page_num} UPSERT COMPLETE",
+                        flush=True
+                    )
 
-                    total_chunks += len(structured)
+                    total_chunks += len(
+                        structured
+                    )
 
-                # -------------------------
+                else:
+
+                    print(
+                        f"⚠️ No chunks generated for page {page_num}",
+                        flush=True
+                    )
+
+                # ============================================
+                # MEMORY AFTER UPSERT
+                # ============================================
+
+                mem(
+                    f"MEMORY AFTER UPSERT PAGE {page_num}"
+                )
+
+                # ============================================
                 # FREE MEMORY
-                # -------------------------
+                # ============================================
 
                 del structured
-
                 del page_text
 
-                import gc
-                gc.collect()
+                cleanup_memory()
 
-                try:
-                    import ctypes
-                    ctypes.CDLL(
-                        "libc.so.6"
-                    ).malloc_trim(0)
-                except Exception:
-                    pass
+                mem(
+                    f"MEMORY AFTER CLEANUP PAGE {page_num}"
+                )
+
+                # ============================================
+                # PERIODIC MEMORY REPORT
+                # ============================================
+
                 if page_num % 10 == 0:
-                    mem(f"After page {page_num}")
 
-        # ==================================================
-        # TXT / MD
-        # ==================================================
+                    mem(
+                        f"MEMORY AFTER PAGE {page_num}"
+                    )
+
+            print(
+                "📄 PDF STREAM COMPLETE",
+                flush=True
+            )
+
+        # ====================================================
+        # TXT / MARKDOWN
+        # ====================================================
 
         elif suffix in [".txt", ".md"]:
+
             pages_processed = 1
+
+            if job_id:
+
+                update_job(
+
+                    job_id,
+
+                    progress=10,
+
+                    stage="Reading text file..."
+                )
+
+            print(
+                "📄 Reading text/markdown file",
+                flush=True
+            )
+
             with open(
-                    path,
-                    "r",
-                    encoding="utf-8",
-                    errors="ignore"
+
+                path,
+
+                "r",
+
+                encoding="utf-8",
+
+                errors="ignore"
+
             ) as f:
 
-                text = clean_text(f.read())
+                text = f.read()
+
+            print(
+                f"📄 Characters read: {len(text)}",
+                flush=True
+            )
+
+            text = clean_text(text)
+
+            print(
+                "✂️ Chunking text file...",
+                flush=True
+            )
 
             chunks = chunk_text(
+
                 text,
+
                 job_id=job_id
             )
 
@@ -443,14 +886,23 @@ def ingest_file(
 
             for i, chunk in enumerate(chunks):
 
-                chunk = chunk.strip()
+                if not chunk:
+
+                    continue
+
+                chunk = str(
+                    chunk
+                ).strip()
 
                 if not chunk:
+
                     continue
 
                 structured.append({
 
-                    "id": str(uuid.uuid4()),
+                    "id": str(
+                        uuid.uuid4()
+                    ),
 
                     "text": chunk,
 
@@ -464,15 +916,23 @@ def ingest_file(
 
                     "metadata": {
 
-                        "file_hash": file_hash,
+                        "file_hash":
+                            file_hash,
 
-                        "filename": filename,
+                        "filename":
+                            filename,
 
-                        "is_code": is_code_chunk(chunk)
-
+                        "is_code":
+                            is_code_chunk(
+                                chunk
+                            )
                     }
-
                 })
+
+            print(
+                f"✂️ CHUNKS CREATED: {len(structured)}",
+                flush=True
+            )
 
             if not structured:
 
@@ -480,68 +940,189 @@ def ingest_file(
 
                     "status": "error",
 
-                    "message": "No valid chunks generated"
-
+                    "message":
+                        "No valid chunks generated"
                 }
 
+            mem(
+                "MEMORY BEFORE TEXT UPSERT"
+            )
+
+            print(
+                f"🔥 Uploading {len(structured)} text chunks",
+                flush=True
+            )
 
             get_upserter().upsert_chunks(
+
                 structured,
+
                 job_id=job_id
             )
-            total_chunks = len(structured)
+
+            total_chunks = len(
+                structured
+            )
+
+            print(
+                "✅ TEXT UPSERT COMPLETE",
+                flush=True
+            )
+
+            del structured
+            del chunks
+            del text
+
+            cleanup_memory()
+
+            mem(
+                "MEMORY AFTER TEXT CLEANUP"
+            )
+
+        # ====================================================
+        # UNSUPPORTED
+        # ====================================================
 
         else:
+
+            print(
+                f"❌ Unsupported file type: {suffix}",
+                flush=True
+            )
 
             return {
 
                 "status": "error",
 
-                "message": f"Unsupported file type: {suffix}"
-
+                "message":
+                    f"Unsupported file type: {suffix}"
             }
 
-        print("=" * 80)
-        print("INGEST COMPLETE")
-        print("TOTAL CHUNKS:", total_chunks)
-        print("=" * 80)
+        # ====================================================
+        # COMPLETE
+        # ====================================================
 
-        elapsed = round(time.time() - start, 1)
+        print("=" * 80, flush=True)
+
+        print(
+            "INGEST COMPLETE",
+            flush=True
+        )
+
+        print(
+            "FILENAME:",
+            filename,
+            flush=True
+        )
+
+        print(
+            "TOTAL PAGES:",
+            pages_processed,
+            flush=True
+        )
+
+        print(
+            "TOTAL CHUNKS:",
+            total_chunks,
+            flush=True
+        )
+
+        print("=" * 80, flush=True)
+
+        elapsed = round(
+            time.time() - start,
+            1
+        )
+
+        mem(
+            "FINAL MEMORY"
+        )
 
         if job_id:
+
             update_job(
+
                 job_id,
+
                 progress=100,
+
                 stage="Completed",
+
                 pages=pages_processed,
+
                 chunks=total_chunks,
+
                 elapsed=elapsed
             )
 
         return {
+
             "status": "ok",
+
             "filename": filename,
+
             "file_hash": file_hash,
+
             "chunks": total_chunks,
+
             "pages": pages_processed,
+
             "elapsed": elapsed
         }
 
+    # ========================================================
+    # ERROR HANDLING
+    # ========================================================
+
     except Exception as e:
 
-        print("❌ INGEST ERROR:", str(e))
+        print("=" * 80, flush=True)
 
-        import traceback
+        print(
+            "❌ INGEST ERROR",
+            flush=True
+        )
+
+        print(
+            "ERROR:",
+            str(e),
+            flush=True
+        )
+
+        print("=" * 80, flush=True)
+
         traceback.print_exc()
 
+        mem(
+            "MEMORY AT INGEST ERROR"
+        )
+
         if job_id:
-            update_job(
-                job_id,
-                progress=100,
-                stage=f"Failed: {e}"
-            )
+
+            try:
+
+                update_job(
+
+                    job_id,
+
+                    progress=100,
+
+                    stage=f"Failed: {e}"
+                )
+
+            except Exception as job_error:
+
+                print(
+                    "❌ Failed to update job:",
+                    job_error,
+                    flush=True
+                )
+
+        cleanup_memory()
 
         return {
+
             "status": "error",
+
             "message": str(e)
         }
