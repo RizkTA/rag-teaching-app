@@ -285,6 +285,8 @@ def run_ingestion_job(temp_path: str, filename: str, replace_existing: bool, job
         status = result.get("status")
 
         if status == "ok":
+            create_qdrant_indexes()
+
             if result.get("duplicate", False):
                 save_history(
                     filename=filename,
