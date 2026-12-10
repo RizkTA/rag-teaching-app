@@ -54,10 +54,18 @@ class QdrantStore:
         self.ensure_indexes(UPLOADED_FILES_COLLECTION)
 
     def _create_client(self):
+        if not self.url:
+            raise ValueError("QDRANT_URL is missing")
+
+        if not self.api_key:
+            raise ValueError("QDRANT_API_KEY is missing")
+
         return QdrantClient(
             url=self.url,
             api_key=self.api_key,
-            timeout=self.timeout,
+            timeout=30,
+            check_compatibility=False,
+            prefer_grpc=False,
         )
 
     def _get_client(self):
@@ -76,28 +84,47 @@ class QdrantStore:
 
     @staticmethod
     def _is_retryable(exc):
-        if isinstance(exc, (ResponseHandlingException, ConnectError, OSError)):
+        import httpx
+
+        if isinstance(
+                exc,
+                (
+                        ResponseHandlingException,
+                        ConnectError,
+                        OSError,
+                        httpx.TimeoutException,
+                        httpx.NetworkError,
+                ),
+        ):
             return True
-        if isinstance(exc, RuntimeError) and "client has been closed" in str(exc).lower():
-            return True
+
         return False
 
     def _run_with_retry(self, fn, *args, **kwargs):
         last_exc = None
+
         for attempt in range(self.max_retries):
             client = self._get_client()
+
             try:
                 return fn(client, *args, **kwargs)
+
             except Exception as exc:
                 if not self._is_retryable(exc):
                     raise
+
                 last_exc = exc
+
                 print(
-                    f"⚠️ Qdrant transient error on attempt {attempt + 1}/{self.max_retries}: {exc}"
+                    f"Qdrant connection failure "
+                    f"{attempt + 1}/{self.max_retries}: "
+                    f"{type(exc).__name__}: {exc}"
                 )
-                self._reconnect(failed_client=client)
+
                 if attempt < self.max_retries - 1:
-                    time.sleep(self.base_delay * (2 ** attempt))
+                    self._reconnect(failed_client=client)
+                    time.sleep(max(1, self.base_delay) * (2 ** attempt))
+
         raise last_exc
 
     def ensure_indexes(self, collection_name):
