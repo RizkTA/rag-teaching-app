@@ -1,3 +1,4 @@
+import threading
 import time
 from httpx import ConnectError
 from qdrant_client import QdrantClient
@@ -15,17 +16,26 @@ from qdrant_client.models import (
 from app.config import QDRANT_API_KEY
 
 UPLOADED_FILES_COLLECTION = "uploaded_files"
-TRANSIENT_QDRANT_ERRORS = (ResponseHandlingException, ConnectError, OSError)
 
 
 class QdrantStore:
-    def __init__(self, url, collection_name, embed_dim, timeout=120, max_retries=3):
+    def __init__(
+        self,
+        url,
+        collection_name,
+        embed_dim,
+        timeout=120,
+        max_retries=3,
+        base_delay=0.25,
+    ):
         self.url = url
         self.api_key = QDRANT_API_KEY
         self.collection_name = collection_name
         self.embed_dim = embed_dim
         self.timeout = timeout
         self.max_retries = max_retries
+        self.base_delay = base_delay
+        self._lock = threading.Lock()
 
         print("=" * 70)
         print("🔥 CONNECTING TO QDRANT")
@@ -34,7 +44,7 @@ class QdrantStore:
         print("=" * 70)
 
         self.client = self._create_client()
-        self._run_with_retry(self.client.get_collections)
+        self._run_with_retry(lambda c: c.get_collections())
         print("✅ Connected to Qdrant")
 
         self._ensure_collection(self.collection_name, self.embed_dim)
@@ -50,24 +60,44 @@ class QdrantStore:
             timeout=self.timeout,
         )
 
-    def _reconnect(self):
-        try:
-            self.client.close()
-        except Exception:
-            pass
-        self.client = self._create_client()
+    def _get_client(self):
+        with self._lock:
+            return self.client
+
+    def _reconnect(self, failed_client=None):
+        with self._lock:
+            if failed_client is None or self.client is failed_client:
+                old_client = self.client
+                self.client = self._create_client()
+                try:
+                    old_client.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _is_retryable(exc):
+        if isinstance(exc, (ResponseHandlingException, ConnectError, OSError)):
+            return True
+        if isinstance(exc, RuntimeError) and "client has been closed" in str(exc).lower():
+            return True
+        return False
 
     def _run_with_retry(self, fn, *args, **kwargs):
         last_exc = None
         for attempt in range(self.max_retries):
+            client = self._get_client()
             try:
-                return fn(*args, **kwargs)
-            except TRANSIENT_QDRANT_ERRORS as exc:
+                return fn(client, *args, **kwargs)
+            except Exception as exc:
+                if not self._is_retryable(exc):
+                    raise
                 last_exc = exc
-                print(f"⚠️ Qdrant transient error on attempt {attempt + 1}/{self.max_retries}: {exc}")
-                self._reconnect()
+                print(
+                    f"⚠️ Qdrant transient error on attempt {attempt + 1}/{self.max_retries}: {exc}"
+                )
+                self._reconnect(failed_client=client)
                 if attempt < self.max_retries - 1:
-                    time.sleep(0.25 * (2 ** attempt))
+                    time.sleep(self.base_delay * (2 ** attempt))
         raise last_exc
 
     def ensure_indexes(self, collection_name):
@@ -81,18 +111,19 @@ class QdrantStore:
         for field_name, schema in indexes:
             try:
                 self._run_with_retry(
-                    self.client.create_payload_index,
-                    collection_name=collection_name,
-                    field_name=field_name,
-                    field_schema=schema,
+                    lambda c, fn=field_name, sc=schema: c.create_payload_index(
+                        collection_name=collection_name,
+                        field_name=fn,
+                        field_schema=sc,
+                    )
                 )
                 print(f"✅ Index ready: {field_name}")
             except Exception as e:
                 print(f"ℹ️ Index check ({field_name}): {e}")
 
     def _ensure_collection(self, collection_name, vector_size):
-        collections = self._run_with_retry(self.client.get_collections)
-        existing = {c.name for c in collections.collections}
+        collections = self._run_with_retry(lambda c: c.get_collections())
+        existing = {col.name for col in collections.collections}
 
         if collection_name in existing:
             print(f"✅ Collection '{collection_name}' already exists")
@@ -100,44 +131,47 @@ class QdrantStore:
 
         print(f"🔥 Creating collection '{collection_name}'")
         self._run_with_retry(
-            self.client.create_collection,
-            collection_name=collection_name,
-            vectors_config=VectorParams(
-                size=vector_size,
-                distance=Distance.COSINE,
-            ),
+            lambda c: c.create_collection(
+                collection_name=collection_name,
+                vectors_config=VectorParams(
+                    size=vector_size,
+                    distance=Distance.COSINE,
+                ),
+            )
         )
         print(f"✅ Collection '{collection_name}' created")
 
     def delete_by_filename(self, filename):
         self._run_with_retry(
-            self.client.delete,
-            collection_name=self.collection_name,
-            points_selector=Filter(
-                must=[
-                    FieldCondition(
-                        key="filename",
-                        match=MatchValue(value=filename),
-                    )
-                ]
-            ),
-            wait=True,
+            lambda c: c.delete(
+                collection_name=self.collection_name,
+                points_selector=Filter(
+                    must=[
+                        FieldCondition(
+                            key="filename",
+                            match=MatchValue(value=filename),
+                        )
+                    ]
+                ),
+                wait=True,
+            )
         )
         print("✅ Deleted:", filename)
 
     def delete_by_file_hash(self, file_hash):
         self._run_with_retry(
-            self.client.delete,
-            collection_name=self.collection_name,
-            points_selector=Filter(
-                must=[
-                    FieldCondition(
-                        key="file_hash",
-                        match=MatchValue(value=file_hash),
-                    )
-                ]
-            ),
-            wait=True,
+            lambda c: c.delete(
+                collection_name=self.collection_name,
+                points_selector=Filter(
+                    must=[
+                        FieldCondition(
+                            key="file_hash",
+                            match=MatchValue(value=file_hash),
+                        )
+                    ]
+                ),
+                wait=True,
+            )
         )
         print(f"✅ Deleted vectors for hash: {file_hash}")
 
@@ -152,9 +186,10 @@ class QdrantStore:
                 for j in range(i, min(i + batch_size, len(ids)))
             ]
             self._run_with_retry(
-                self.client.upsert,
-                collection_name=self.collection_name,
-                points=points,
+                lambda c, pts=points: c.upsert(
+                    collection_name=self.collection_name,
+                    points=pts,
+                )
             )
         print("✅ Upsert completed")
 
@@ -171,13 +206,14 @@ class QdrantStore:
             )
 
         results = self._run_with_retry(
-            self.client.query_points,
-            collection_name=self.collection_name,
-            query=query_vector,
-            limit=top_k,
-            query_filter=query_filter,
-            with_payload=True,
-            with_vectors=with_vectors,
+            lambda c: c.query_points(
+                collection_name=self.collection_name,
+                query=query_vector,
+                limit=top_k,
+                query_filter=query_filter,
+                with_payload=True,
+                with_vectors=with_vectors,
+            )
         )
 
         points = getattr(results, "points", []) or []
@@ -193,17 +229,19 @@ class QdrantStore:
 
     def delete_all(self):
         self._run_with_retry(
-            self.client.delete_collection,
-            collection_name=self.collection_name,
+            lambda c: c.delete_collection(
+                collection_name=self.collection_name,
+            )
         )
         print("✅ Collection deleted")
 
         self._run_with_retry(
-            self.client.create_collection,
-            collection_name=self.collection_name,
-            vectors_config=VectorParams(
-                size=self.embed_dim,
-                distance=Distance.COSINE,
-            ),
+            lambda c: c.create_collection(
+                collection_name=self.collection_name,
+                vectors_config=VectorParams(
+                    size=self.embed_dim,
+                    distance=Distance.COSINE,
+                ),
+            )
         )
         print("✅ Empty collection recreated")
