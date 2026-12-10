@@ -1,4 +1,5 @@
 import os
+import threading
 from functools import lru_cache
 
 print("🔥 EMBEDDER.PY IMPORT START", flush=True)
@@ -6,108 +7,50 @@ print("🔥 EMBEDDER.PY IMPORT START", flush=True)
 # ============================================================
 # FORCE CPU
 # ============================================================
-
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
-# ============================================================
-# FASTEMBED
-# ============================================================
-
 from fastembed import TextEmbedding
+
+_EMBED_LOCK = threading.Lock()
+MODEL_NAME = "BAAI/bge-small-en-v1.5"
 
 
 # ============================================================
 # FASTEMBED SINGLETON — LAZY LOADING
 # ============================================================
-#
-# IMPORTANT:
-# The model is NOT created when this module is imported.
-#
-# It is created only the first time get_embedder() is called.
-#
-# @lru_cache(maxsize=1) ensures that the same model instance
-# is reused for the lifetime of this Python process.
-# ============================================================
-
 @lru_cache(maxsize=1)
 def get_embedder():
-
     print("🔥 Creating FastEmbed singleton...", flush=True)
-
     try:
-
         model = TextEmbedding(
-            model_name="BAAI/bge-small-en-v1.5",
-            providers=["CPUExecutionProvider"]
+            model_name=MODEL_NAME,
+            providers=["CPUExecutionProvider"],
         )
-
-        print(
-            "🔥 FastEmbed singleton ready",
-            flush=True
-        )
-
+        print("🔥 FastEmbed singleton ready", flush=True)
         return model
-
     except Exception as e:
-
-        print(
-            "❌ FASTEMBED INITIALIZATION FAILED:",
-            str(e),
-            flush=True
-        )
-
+        print("❌ FASTEMBED INITIALIZATION FAILED:", str(e), flush=True)
         raise
 
 
 # ============================================================
 # TEXT SANITIZATION
 # ============================================================
-
 def sanitize_text(x):
-
     if x is None:
         return ""
 
-    # --------------------------------------------------------
-    # Normal string
-    # --------------------------------------------------------
-
     if isinstance(x, str):
-
         return x.strip()
 
-    # --------------------------------------------------------
-    # List
-    # --------------------------------------------------------
-
     if isinstance(x, list):
-
         cleaned = []
-
         for item in x:
-
-            # Nested list
             if isinstance(item, list):
-
-                cleaned.extend(
-                    str(v)
-                    for v in item
-                    if v is not None
-                )
-
-            else:
-
-                if item is not None:
-
-                    cleaned.append(
-                        str(item)
-                    )
-
+                cleaned.extend(str(v) for v in item if v is not None)
+            elif item is not None:
+                cleaned.append(str(item))
         return " ".join(cleaned).strip()
-
-    # --------------------------------------------------------
-    # Anything else
-    # --------------------------------------------------------
 
     return str(x).strip()
 
@@ -115,81 +58,29 @@ def sanitize_text(x):
 # ============================================================
 # EMBEDDING
 # ============================================================
-
-def embed_texts(texts):
-
+def embed_texts(texts, batch_size=32):
     if not texts:
-
-        print(
-            "⚠️ embed_texts() received empty input",
-            flush=True
-        )
-
+        print("⚠️ embed_texts() received empty input", flush=True)
         return []
 
-    # --------------------------------------------------------
-    # Sanitize input
-    # --------------------------------------------------------
-
-    cleaned_texts = [
-        sanitize_text(text)
-        for text in texts
-    ]
-
-    # Remove empty strings
-    cleaned_texts = [
-        text
-        for text in cleaned_texts
-        if text
-    ]
+    cleaned_texts = [t for t in (sanitize_text(text) for text in texts) if t]
 
     if not cleaned_texts:
-
-        print(
-            "⚠️ No valid text available for embedding",
-            flush=True
-        )
-
+        print("⚠️ No valid text available for embedding", flush=True)
         return []
 
-    # --------------------------------------------------------
-    # Get cached FastEmbed model
-    # --------------------------------------------------------
-
-    model = get_embedder()
-
-    print(
-        f"🔥 EMBEDDING {len(cleaned_texts)} TEXTS",
-        flush=True
-    )
-
-    # --------------------------------------------------------
-    # Generate embeddings
-    # --------------------------------------------------------
+    print(f"🔥 EMBEDDING {len(cleaned_texts)} TEXTS", flush=True)
 
     try:
+        with _EMBED_LOCK:
+            model = get_embedder()
+            vectors = [
+                vector.tolist()
+                for vector in model.embed(cleaned_texts, batch_size=batch_size)
+            ]
 
-        vectors = list(
-            model.embed(cleaned_texts)
-        )
-
-        print(
-            f"🔥 EMBEDDING COMPLETE: {len(vectors)} VECTORS",
-            flush=True
-        )
-
-        return [
-            vector.tolist()
-            for vector in vectors
-        ]
-
+        print(f"🔥 EMBEDDING COMPLETE: {len(vectors)} VECTORS", flush=True)
+        return vectors
     except Exception as e:
-
-        print(
-            "❌ EMBEDDING FAILED:",
-            str(e),
-            flush=True
-        )
-
+        print("❌ EMBEDDING FAILED:", str(e), flush=True)
         raise
-
