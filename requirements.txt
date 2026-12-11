@@ -8,6 +8,7 @@ groq
 pymupdf
 pypdf==4.2.0
 numpy==1.26.4
+pyarrow<18.0.0
 streamlit
 requests
 rank-bm25
@@ -15,5 +16,3 @@ pydantic>=2.7.0
 psutil
 Pillow
 pytesseract
-Pillow
-PyMuPDF
